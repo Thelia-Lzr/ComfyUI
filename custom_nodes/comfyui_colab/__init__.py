@@ -86,6 +86,7 @@ class Colab:
         self.auth_url = None
         self.auth_pipe = None
         self.remote_models = None
+        self.progress = None
 
     def state(self):
         gpu = session_gpu()
@@ -96,10 +97,11 @@ class Colab:
             "error": self.error, "authUrl": self.auth_url,
             "hasResult": (root() / "result.zip").is_file(),
             "remoteModels": self.remote_models if gpu else None,
+            "progress": self.progress,
         }
 
     def start(self, operation, *args):
-        self.error = None
+        self.error = self.progress = None
         self.task = asyncio.create_task(self.perform(operation, *args))
 
     async def perform(self, operation, *args):
@@ -111,6 +113,7 @@ class Colab:
             self.error = f"Could not complete the Colab operation ({self.phase})."
         finally:
             self.phase = "idle"
+            self.progress = None
 
     async def command(self, program, *args, timeout=900, extra_env=None, allow_auth=False):
         env = {**os.environ, "PATH": TOOL_PATH, "PYTHONUNBUFFERED": "1", "NO_COLOR": "1", **(extra_env or {})}
@@ -142,6 +145,9 @@ class Colab:
                         self.phase = "running"
                     elif line == "Loading workflow nodes":
                         self.phase = "starting"
+                        self.progress = None
+                    elif line.startswith("COMFY_COLAB_PROGRESS: "):
+                        self.progress = json.loads(line.partition(": ")[2])
                     elif line.startswith("COMFY_COLAB_MODEL: "):
                         entry = json.loads(line.partition(": ")[2])
                         remote_models.append({
@@ -211,6 +217,7 @@ class Colab:
             raise ColabError("Connect to Colab before reading its model library.")
         self.phase = "inventory"
         self.remote_models = None
+        self.progress = None
         runner = Path(__file__).with_name("remote.py").read_text()
         with tempfile.TemporaryDirectory(dir=root()) as directory:
             script = Path(directory) / "list_models.py"
@@ -244,6 +251,7 @@ class Colab:
             self.phase = "preparing"
             await self.cli("exec", "-s", SESSION, "--timeout", "0", "-f", script, timeout=8 * 3600)
             self.phase = "downloading"
+            self.progress = None
             await self.cli("download", "-s", SESSION, result_name, result)
             if not zipfile.is_zipfile(result):
                 raise ColabError("Colab returned an invalid result archive.")

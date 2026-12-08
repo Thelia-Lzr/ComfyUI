@@ -1,6 +1,8 @@
 import asyncio
 import json
+import math
 import sys
+import time
 from pathlib import Path
 
 
@@ -12,9 +14,26 @@ class ExecutionEvents:
     def __init__(self, asset_manager, node_replace_manager):
         self.asset_manager = asset_manager
         self.node_replace_manager = node_replace_manager
+        self.prompt = {}
+        self.last_progress = 0.0
 
     def send_sync(self, event, data, sid=None):
-        pass
+        if event == "executing" and data.get("node") is not None:
+            self.progress(data["node"])
+
+    def progress(self, node_id, completed=None, total=None):
+        completed = completed if completed is not None and math.isfinite(completed) and completed >= 0 else None
+        total = total if total is not None and math.isfinite(total) and total > 0 else None
+        now = time.monotonic()
+        if completed is not None and completed != total and now - self.last_progress < 0.25:
+            return
+        self.last_progress = now
+        node = self.prompt.get(str(node_id), {})
+        label = node.get("_meta", {}).get("title") or node.get("class_type") or str(node_id)
+        print("COMFY_COLAB_PROGRESS: " + json.dumps({
+            "kind": "node", "name": label, "nodeId": str(node_id),
+            "completed": completed, "total": total,
+        }), flush=True)
 
     def send_progress_text(self, text, node_id):
         print(text, flush=True)
@@ -37,6 +56,8 @@ async def execute_graph(config):
     from app.assets.manager import NoAssets
     from app.node_replace_manager import NodeReplaceManager
     from comfy.cli_args import args
+    from comfy.utils import set_progress_bar_global_hook
+    from comfy_execution.utils import get_executing_context
     from server import PromptServer
 
     folder_paths.set_input_directory(str(work / "input"))
@@ -58,6 +79,15 @@ async def execute_graph(config):
     job = config["job"]
     prompt = job["prompt"]
     events.node_replace_manager.apply_replacements(prompt)
+    events.prompt = prompt
+
+    def on_step(value, total, preview_image, prompt_id=None, node_id=None):
+        context = get_executing_context()
+        active_node = node_id or (context.node_id if context else events.last_node_id)
+        if active_node is not None:
+            events.progress(active_node, value, total)
+
+    set_progress_bar_global_hook(on_step)
     valid, error, outputs, node_errors = await execution.validate_prompt(job["id"], prompt, None)
     if not valid or node_errors:
         raise RuntimeError(f"Workflow validation failed: {node_errors or error}")
@@ -68,7 +98,7 @@ async def execute_graph(config):
     )
     print("Running workflow", flush=True)
     await executor.execute_async(
-        prompt, job["id"], {"extra_pnginfo": {"workflow": job["workflow"]}}, outputs,
+        prompt, job["id"], {"client_id": "colab", "extra_pnginfo": {"workflow": job["workflow"]}}, outputs,
     )
     if not executor.success:
         errors = [

@@ -3,6 +3,7 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 import venv
@@ -51,6 +52,28 @@ def report_models(version, directories):
     print("COMFY_COLAB_MODELS_END", flush=True)
 
 
+def copy_model(source, dest, name):
+    length = source.headers.get("Content-Length", "")
+    total = int(length) if length.isdecimal() and int(length) > 0 else None
+    completed = 0
+    last_update = 0.0
+
+    def report():
+        print("COMFY_COLAB_PROGRESS: " + json.dumps({
+            "kind": "model", "name": name, "completed": completed, "total": total,
+        }), flush=True)
+
+    report()
+    while chunk := source.read(4 * 1024**2):
+        dest.write(chunk)
+        completed += len(chunk)
+        now = time.monotonic()
+        if now - last_update >= 0.5:
+            report()
+            last_update = now
+    report()
+
+
 def fetch_models(models, paths):
     for model in models:
         name = model["name"]
@@ -83,7 +106,7 @@ def fetch_models(models, paths):
             with urllib.request.urlopen(request, timeout=60) as source, partial.open("wb") as dest:
                 if source.headers.get_content_type() in {"text/html", "application/json"}:
                     raise ValueError("the URL returned a page instead of a model")
-                shutil.copyfileobj(source, dest)
+                copy_model(source, dest, name)
             if expected_hash:
                 with partial.open("rb") as stream:
                     if hashlib.file_digest(stream, "sha256").hexdigest() != expected_hash:
@@ -135,7 +158,15 @@ def run_prompt(repo, python, work, paths, job, executor_source):
     config.write_text(json.dumps({
         "repo": str(repo), "work": str(work), "modelPaths": paths, "job": job,
     }))
-    subprocess.run([str(python), "-u", str(script), str(config)], cwd=repo, check=True)
+    command = [str(python), "-u", str(script), str(config)]
+    with subprocess.Popen(
+        command, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace",
+    ) as worker:
+        for line in worker.stdout:
+            print(line, end="", flush=True)
+        if code := worker.wait():
+            raise subprocess.CalledProcessError(code, command)
     return json.loads((work / "outputs.json").read_text())
 
 

@@ -1,6 +1,9 @@
 import importlib.util
+import io
+import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -38,3 +41,20 @@ class RemoteModelsTest(unittest.TestCase):
             model.unlink()
             with self.assertRaisesRegex(RuntimeError, "missing on Colab"):
                 remote.fetch_models(manifest, paths)
+
+
+    def test_model_transfer_reports_downloaded_bytes(self):
+        class Response(io.BytesIO):
+            headers = {"Content-Length": "8"}
+
+        output = io.StringIO()
+        target = io.BytesIO()
+        with redirect_stdout(output):
+            remote.copy_model(Response(b"download"), target, "model.safetensors")
+
+        events = [json.loads(line.partition(": ")[2]) for line in output.getvalue().splitlines()]
+        self.assertEqual(target.getvalue(), b"download")
+        self.assertEqual(events[0]["completed"], 0)
+        self.assertEqual(events[-1], {
+            "kind": "model", "name": "model.safetensors", "completed": 8, "total": 8,
+        })
