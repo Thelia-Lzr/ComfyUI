@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import uuid
 import zipfile
 from pathlib import Path
@@ -84,14 +85,17 @@ class Colab:
         self.error = None
         self.auth_url = None
         self.auth_pipe = None
+        self.remote_models = None
 
     def state(self):
+        gpu = session_gpu()
         return {
             "supported": SUPPORTED, "installed": bool(executable()),
-            "gpu": session_gpu(), "phase": self.phase,
+            "gpu": gpu, "phase": self.phase,
             "busy": bool(self.task and not self.task.done()),
             "error": self.error, "authUrl": self.auth_url,
             "hasResult": (root() / "result.zip").is_file(),
+            "remoteModels": self.remote_models if gpu else None,
         }
 
     def start(self, operation, *args):
@@ -117,6 +121,8 @@ class Colab:
         )
         remote_error = None
         hints = []
+        remote_models = []
+        inventory_finished = False
         auth_prefix = False
         previous_phase = self.phase
         try:
@@ -134,8 +140,16 @@ class Colab:
                         self.phase = "models"
                     elif line.startswith("Running workflow"):
                         self.phase = "running"
-                    elif line.startswith("Starting remote ComfyUI"):
+                    elif line == "Loading workflow nodes":
                         self.phase = "starting"
+                    elif line.startswith("COMFY_COLAB_MODEL: "):
+                        entry = json.loads(line.partition(": ")[2])
+                        remote_models.append({
+                            "directory": model_directory(entry["directory"]),
+                            "name": relative_path(entry["name"]),
+                        })
+                    elif line == "COMFY_COLAB_MODELS_END":
+                        inventory_finished = True
                     elif "not found." in line and f"Session '{SESSION}'" in line:
                         hints.append("missing_session")
                     elif any(word in line.lower() for word in ("quota", "resource_exhausted", "compute units", "tier")):
@@ -143,6 +157,7 @@ class Colab:
                 if await process.wait():
                     suffix = " Check your Colab GPU availability and compute units." if "quota" in hints else ""
                     raise ColabError(remote_error or f"Colab could not finish {previous_phase}.{suffix}", hints)
+                return remote_models if inventory_finished else None
         finally:
             self.auth_url = self.auth_pipe = None
             if process.returncode is None:
@@ -153,7 +168,7 @@ class Colab:
         path = executable()
         if not path:
             raise ColabError("Install the Colab CLI first.")
-        await self.command(path, "--config", root() / "sessions.json", *args, timeout=timeout, allow_auth=True)
+        return await self.command(path, "--config", root() / "sessions.json", *args, timeout=timeout, allow_auth=True)
 
     async def install(self):
         self.phase = "installing"
@@ -174,7 +189,7 @@ class Colab:
         if not executable():
             raise ColabError("Colab CLI installed but its executable was not found.")
 
-    async def connect(self, gpu):
+    async def ensure_connection(self, gpu):
         self.phase = "connecting"
         if session_gpu():
             try:
@@ -183,14 +198,35 @@ class Colab:
             except ColabError as error:
                 if "missing_session" not in error.hints:
                     raise
+        self.remote_models = None
         await self.cli("new", "-s", SESSION, "--gpu", gpu)
+
+    async def connect(self, gpu):
+        await self.ensure_connection(gpu)
+        await self.refresh_models()
+
+    async def refresh_models(self):
+        if not session_gpu():
+            self.remote_models = None
+            raise ColabError("Connect to Colab before reading its model library.")
+        self.phase = "inventory"
+        self.remote_models = None
+        runner = Path(__file__).with_name("remote.py").read_text()
+        with tempfile.TemporaryDirectory(dir=root()) as directory:
+            script = Path(directory) / "list_models.py"
+            script.write_text(f"{runner}\nreport_models({COMFY_VERSION!r}, {model_directories()!r})\n")
+            inventory = await self.cli("exec", "-s", SESSION, "-f", script, timeout=150)
+        if inventory is None:
+            raise ColabError("Colab did not return its model library.")
+        self.remote_models = inventory
 
     async def stop(self):
         self.phase = "stopping"
         await self.cli("stop", "-s", SESSION)
+        self.remote_models = None
 
     async def run(self, gpu, job, media):
-        await self.connect(gpu)
+        await self.ensure_connection(gpu)
         self.phase = "uploading"
         work = root() / job["id"]
         work.mkdir(mode=0o700)
@@ -202,7 +238,8 @@ class Colab:
             await asyncio.to_thread(write_archive, upload, media)
             payload = json.dumps(job, ensure_ascii=True)
             runner = Path(__file__).with_name("remote.py").read_text()
-            script.write_text(f"{runner}\nrun_job(json.loads({payload!r}))\n")
+            executor = Path(__file__).with_name("executor.py").read_text()
+            script.write_text(f"{runner}\nrun_job(json.loads({payload!r}), {executor!r})\n")
             await self.cli("upload", "-s", SESSION, upload, upload.name)
             self.phase = "preparing"
             await self.cli("exec", "-s", SESSION, "--timeout", "0", "-f", script, timeout=8 * 3600)
@@ -215,6 +252,8 @@ class Colab:
                 await self.cli("rm", "-s", SESSION, result_name, timeout=30)
         finally:
             await asyncio.to_thread(shutil.rmtree, work, True)
+            with contextlib.suppress(ColabError, TimeoutError, OSError, ValueError):
+                await self.refresh_models()
 
 
 def write_archive(path, media):
@@ -236,7 +275,7 @@ def model_directories():
     return sorted(name for name in folder_paths.folder_names_and_paths if name not in {"custom_nodes", "datasets"})
 
 
-def prepare_job(data):
+def prepare_job(data, remote_models):
     prompt, workflow = data.get("prompt"), data.get("workflow")
     if not isinstance(prompt, dict) or not prompt or not isinstance(workflow, dict):
         raise ValueError("An executable workflow is required.")
@@ -248,6 +287,9 @@ def prepare_job(data):
             raise ValueError(f"Node {name!r} is unavailable on the Colab runtime.")
 
     registry = read_registry(root() / "sources.json")
+    available = {
+        (item["directory"], item["name"]) for item in (remote_models or [])
+    }
     models, unresolved = [], []
     for item in data.get("models", []):
         name = relative_path(item.get("name"))
@@ -256,9 +298,12 @@ def prepare_job(data):
             matches = [record for record in registry.values() if record["name"] == name]
             if len(matches) == 1:
                 models.append(matches[0])
-            else:
+                continue
+            remote = [folder for folder, file in available if file == name]
+            if len(remote) != 1:
                 unresolved.append(name)
-            continue
+                continue
+            directory = remote[0]
         directory = model_directory(directory)
         record = registry.get(f"{directory}/{name}")
         if record:
@@ -267,7 +312,10 @@ def prepare_job(data):
         url = item.get("url")
         parsed = urlsplit(url) if isinstance(url, str) else None
         if not parsed or parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
-            unresolved.append(f"{directory}/{name}")
+            if (directory, name) in available or (remote_models is None and session_gpu()):
+                models.append({"name": name, "directory": directory})
+            else:
+                unresolved.append(f"{directory}/{name}")
             continue
         model = {"name": name, "directory": directory, "url": url}
         digest = item.get("sha256")
@@ -291,7 +339,7 @@ def prepare_job(data):
 
     job = {
         "id": uuid.uuid4().hex, "version": COMFY_VERSION, "prompt": prompt,
-        "workflow": workflow, "models": list({
+        "workflow": workflow, "directories": model_directories(), "models": list({
             (model["directory"], model["name"]): model for model in models
         }.values()),
     }
@@ -327,7 +375,7 @@ async def list_models(request):
     })
 
 
-@routes.post("/colab/{action:install|connect|stop|run|authorize|lookup-model|save-model}")
+@routes.post("/colab/{action:install|connect|stop|run|authorize|lookup-model|save-model|refresh-models}")
 async def dispatch(request):
     if not trusted(request):
         return web.Response(status=403)
@@ -376,8 +424,10 @@ async def dispatch(request):
                 colab.start(colab.connect, gpu)
             elif action == "stop":
                 colab.start(colab.stop)
+            elif action == "refresh-models":
+                colab.start(colab.refresh_models)
             elif action == "run":
-                job, media = prepare_job(data)
+                job, media = prepare_job(data, colab.remote_models)
                 colab.start(colab.run, gpu, job, media)
         return web.json_response(colab.state(), status=202)
     except ValueError as error:

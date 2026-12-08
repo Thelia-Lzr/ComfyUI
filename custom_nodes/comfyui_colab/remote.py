@@ -1,10 +1,8 @@
 import hashlib
 import json
 import shutil
-import socket
 import subprocess
 import sys
-import time
 import urllib.error
 import urllib.request
 import venv
@@ -12,17 +10,70 @@ import zipfile
 from pathlib import Path
 
 
-def fetch_models(models, directory):
+MODEL_EXTENSIONS = {
+    ".safetensors", ".ckpt", ".gguf", ".pt", ".pt2", ".pth", ".bin", ".onnx", ".sft",
+    ".pkl", ".yaml", ".yml", ".ggml",
+}
+FOLDER_ALIASES = {
+    "text_encoders": ("clip",),
+    "diffusion_models": ("unet",),
+    "controlnet": ("t2i_adapter",),
+}
+
+
+def model_paths(home, version, directories):
+    roots = (home / version / "models", Path("/content/models"), Path("/content/ComfyUI/models"))
+    return {
+        category: [
+            str(root / folder) for root in roots
+            for folder in (category, *FOLDER_ALIASES.get(category, ()))
+        ]
+        for category in directories
+    }
+
+
+def list_models(paths):
+    entries = set()
+    for directory, folders in paths.items():
+        for folder in map(Path, folders):
+            if not folder.is_dir():
+                continue
+            for file in folder.rglob("*"):
+                if file.suffix.lower() in MODEL_EXTENSIONS and file.is_file() and file.stat().st_size:
+                    entries.add((directory, file.relative_to(folder).as_posix()))
+    return [{"directory": directory, "name": name} for directory, name in sorted(entries)]
+
+
+def report_models(version, directories):
+    paths = model_paths(Path("/content/comfyui-remote"), version, directories)
+    for model in list_models(paths):
+        print("COMFY_COLAB_MODEL: " + json.dumps(model), flush=True)
+    print("COMFY_COLAB_MODELS_END", flush=True)
+
+
+def fetch_models(models, paths):
     for model in models:
         name = model["name"]
-        target = directory / model["directory"] / name
+        targets = [Path(folder) / name for folder in paths[model["directory"]]]
+        target = targets[0]
+        installed = next((file for file in targets if file.is_file() and file.stat().st_size), None)
+        if "url" not in model:
+            if installed:
+                continue
+            raise RuntimeError(f"Model {name} is missing on Colab. Add its source in the Model Library.")
         expected_hash = model.get("sha256")
         fingerprint = hashlib.sha256(
             (model["url"] + "\n" + (expected_hash or "")).encode()
         ).hexdigest()
         stamp = target.with_name(target.name + ".comfy-colab-source")
-        if target.is_file() and stamp.is_file() and stamp.read_text() == fingerprint:
+        if installed == target and stamp.is_file() and stamp.read_text() == fingerprint:
             continue
+        if installed and expected_hash:
+            with installed.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() == expected_hash:
+                    if installed == target:
+                        stamp.write_text(fingerprint)
+                    continue
 
         print("Downloading model:", name, flush=True)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -47,14 +98,14 @@ def fetch_models(models, directory):
             partial.unlink(missing_ok=True)
 
 
-def prepare_comfy(home, version):
+def prepare_dependencies(home, version):
     repo = home / version
     python = repo / ".venv" / "bin" / "python"
-    ready = repo / ".comfy-colab-ready"
+    ready = repo / ".comfy-colab-executor-ready"
     if ready.is_file() and python.is_file():
         return repo, python
 
-    print("Preparing ComfyUI", version, flush=True)
+    print("Preparing workflow dependencies", version, flush=True)
     if not (repo / ".git").is_dir():
         subprocess.run(
             ["git", "clone", "--depth", "1", "--branch", version,
@@ -63,82 +114,29 @@ def prepare_comfy(home, version):
         )
     if not python.is_file():
         venv.EnvBuilder(with_pip=True, system_site_packages=True).create(repo / ".venv")
+    requirements = [
+        line for line in (repo / "requirements.txt").read_text().splitlines()
+        if not line.startswith(("comfyui-frontend-package", "comfyui-workflow-templates", "comfyui-embedded-docs"))
+    ]
+    requirements_file = repo / ".colab-requirements.txt"
+    requirements_file.write_text("\n".join(requirements) + "\n")
     subprocess.run(
-        [str(python), "-m", "pip", "install", "-r", str(repo / "requirements.txt")],
+        [str(python), "-m", "pip", "install", "-r", str(requirements_file)],
         check=True,
     )
     ready.touch()
     return repo, python
 
 
-def run_prompt(repo, python, inputs, outputs, temp, workflow, prompt, log):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    url = f"http://127.0.0.1:{port}"
-
-    def api(path, data=None):
-        body = json.dumps(data).encode() if data is not None else None
-        request = urllib.request.Request(url + path, body, {"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=20) as reply:
-            return json.load(reply)
-
-    user = temp.parent / "user"
-    user.mkdir()
-    with log.open("w") as stream, subprocess.Popen(
-        [str(python), "main.py", "--listen", "127.0.0.1", "--port", str(port),
-         "--disable-all-custom-nodes", "--offline", "--disable-assets", "--disable-auto-launch",
-         "--input-directory", str(inputs), "--output-directory", str(outputs),
-         "--temp-directory", str(temp), "--user-directory", str(user),
-         "--database-url", "sqlite:///" + str(user / "comfyui.db")],
-        cwd=repo, stdout=stream, stderr=subprocess.STDOUT,
-    ) as server:
-        try:
-            for _ in range(240):
-                if server.poll() is not None:
-                    raise RuntimeError("Remote ComfyUI exited during startup.")
-                try:
-                    api("/system_stats")
-                    break
-                except OSError:
-                    time.sleep(1)
-            else:
-                raise RuntimeError("Timed out starting remote ComfyUI.")
-
-            try:
-                response = api("/prompt", {
-                    "prompt": prompt, "extra_data": {"extra_pnginfo": {"workflow": workflow}},
-                })
-                if response.get("node_errors"):
-                    raise RuntimeError(f"ComfyUI could not validate every output: {response['node_errors']}")
-                job_id = response["prompt_id"]
-            except urllib.error.HTTPError as error:
-                detail = json.load(error)
-                raise RuntimeError(f"ComfyUI rejected the workflow: {detail}") from None
-
-            print("Running workflow", flush=True)
-            while server.poll() is None:
-                history = api(f"/history/{job_id}").get(job_id)
-                if history:
-                    status = history.get("status", {})
-                    if status.get("status_str") != "success":
-                        errors = [
-                            f"{detail.get('node_type')}: {detail.get('exception_message')}"
-                            for action, detail in status.get("messages", [])
-                            if action == "execution_error"
-                        ]
-                        raise RuntimeError("Workflow failed. " + " ".join(errors))
-                    collect_previews(history["outputs"], temp / "temp", outputs)
-                    return history["outputs"]
-                time.sleep(2)
-            raise RuntimeError("Remote ComfyUI exited while running the workflow.")
-        finally:
-            if server.poll() is None:
-                server.terminate()
-                try:
-                    server.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    server.kill()
+def run_prompt(repo, python, work, paths, job, executor_source):
+    script = work / "execute.py"
+    script.write_text(executor_source)
+    config = work / "job.json"
+    config.write_text(json.dumps({
+        "repo": str(repo), "work": str(work), "modelPaths": paths, "job": job,
+    }))
+    subprocess.run([str(python), "-u", str(script), str(config)], cwd=repo, check=True)
+    return json.loads((work / "outputs.json").read_text())
 
 
 def collect_previews(history, temp, outputs):
@@ -160,7 +158,7 @@ def collect_previews(history, temp, outputs):
                     shutil.copyfile(source, dest)
 
 
-def run_job(job):
+def run_job(job, executor_source):
     archive_name = job["id"] + "-input.zip"
     inbox = next(
         (root / archive_name for root in (Path("/content"), Path("/"), Path.home())
@@ -177,27 +175,24 @@ def run_job(job):
     inputs, outputs, temp = (work / name for name in ("input", "output", "temp"))
     for directory in (inputs, outputs, temp):
         directory.mkdir()
-    log = work / "comfyui.log"
     try:
         with zipfile.ZipFile(inbox) as archive:
             archive.extractall(inputs)
-        repo, python = prepare_comfy(home, job["version"])
-        fetch_models(job["models"], repo / "models")
-        print("Starting remote ComfyUI", flush=True)
-        history = run_prompt(
-            repo, python, inputs, outputs, temp, job["workflow"], job["prompt"], log,
-        )
+        repo, python = prepare_dependencies(home, job["version"])
+        paths = model_paths(home, job["version"], job["directories"])
+        fetch_models(job["models"], paths)
+        print("Loading workflow nodes", flush=True)
+        history = run_prompt(repo, python, work, paths, job, executor_source)
+        collect_previews(history, temp, outputs)
         with zipfile.ZipFile(inbox.with_name(job["id"] + "-output.zip"), "w") as archive:
             for output in sorted(outputs.rglob("*")):
                 if output.is_file() and output.resolve().is_relative_to(outputs):
                     archive.write(output, output.relative_to(outputs))
             archive.writestr("workflow.json", json.dumps(job["workflow"], ensure_ascii=False))
             archive.writestr("outputs.json", json.dumps(history, ensure_ascii=False))
+    except subprocess.CalledProcessError:
+        raise
     except Exception as error:
-        if log.exists():
-            with log.open("rb") as stream:
-                stream.seek(max(0, log.stat().st_size - 5000))
-                print(stream.read().decode(errors="replace"), flush=True)
         print("COMFY_COLAB_ERROR: " + str(error).replace("\n", " ")[:1500], flush=True)
         raise
     finally:
